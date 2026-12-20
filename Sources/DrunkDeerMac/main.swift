@@ -593,8 +593,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.menu = buildMenu()
 
         // Auto-start music reactive mode
-        driver.enabled = true
-    }
+        driver.enabled = true    }
 
     private func buildMenu() -> NSMenu {
         let menu = NSMenu()
