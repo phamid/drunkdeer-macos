@@ -102,6 +102,14 @@ codesign --force --deep -s - DrunkDeerMac.app
 open DrunkDeerMac.app
 ```
 
+For a proper release, sign with your Developer ID identity (stable TCC
+identity across updates, notarisation-ready, Gatekeeper-accepted):
+
+```bash
+codesign --force --options runtime --timestamp \
+  --sign "Developer ID Application: Patrick Hamid (E4DUZ8FY37)" DrunkDeerMac.app
+```
+
 The app lives in the menu bar (speaker icon). Click it to toggle **Music
 Reactive Mode**, choose a **Style**, adjust **Tuning** sliders, pick a
 **Colour**, **Rescan** the keyboard, or **Quit**.
