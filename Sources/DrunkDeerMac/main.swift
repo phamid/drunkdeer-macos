@@ -414,6 +414,12 @@ struct Tuning: Codable {
     }
     var brightnessFloor: UInt8 = 1    // never dimmer than this
     var tempoSync: Bool = true        // drive speed from detected BPM + instant onsets
+    var beatPulse: Bool = true        // flash brightness to max on every beat
+    var beatPulseColorRaw: UInt8? = nil  // colour used for the flash (nil = current)
+    var beatPulseColor: LEDColor? {
+        get { beatPulseColorRaw.flatMap { LEDColor(rawValue: $0) } }
+        set { beatPulseColorRaw = newValue?.rawValue }
+    }
 }
 
 @MainActor
@@ -427,10 +433,15 @@ final class MusicReactiveDriver {
     private var lastSpeed: UInt8 = 0xFF
     private var lastBrightness: UInt8 = 0xFF
 
+    // Beat-pulse state
+    private var pulseUntil = Date.distantPast
+    private var lastOnsetSeen: TimeInterval = 0
+
     var tuning = Tuning() {
         didSet { forceResend = true; saveTuning() }
     }
     private var forceResend = false
+    private var wasPulsing = false
 
     private static let defaultsKey = "tuning-v1"
 
@@ -494,7 +505,14 @@ final class MusicReactiveDriver {
         // Instant reaction: an audio onset (drum hit / attack) sends NOW,
         // bypassing the rate limit.
         let onsetFresh = uptime - analyser.lastOnsetTime < 0.06
-        guard now.timeIntervalSince(lastSend) > t.minSendInterval || forceResend || onsetFresh else { return }
+        let newOnset = analyser.lastOnsetTime > lastOnsetSeen + 0.001
+        if newOnset { lastOnsetSeen = analyser.lastOnsetTime }
+        if t.beatPulse && newOnset {
+            pulseUntil = now.addingTimeInterval(0.18)   // flash duration
+        }
+        let pulsing = now < pulseUntil
+        guard now.timeIntervalSince(lastSend) > t.minSendInterval || forceResend || onsetFresh || pulsing != wasPulsing else { return }
+        wasPulsing = pulsing
 
         // Equaliser style: Spectrum mode whose speed rides the live energy.
         // Reactive style: cycle modes on beats, speed from energy.
@@ -523,13 +541,17 @@ final class MusicReactiveDriver {
         }
         let speed = UInt8(max(1, min(10, Int(speedVal))))
 
-        // Brightness: bass * bassDrive, clamped above the floor (1-10)
+        // Brightness: bass * bassDrive, clamped above the floor (1-10).
+        // Beat pulse overrides with a full flash for ~180 ms after each onset.
         let raw = Int(bands.bass * t.bassDrive * 10)
-        let brightness = UInt8(max(Int(t.brightnessFloor), min(10, max(1, raw))))
+        var brightness = UInt8(max(Int(t.brightnessFloor), min(10, max(1, raw))))
+        if pulsing { brightness = 10 }
 
-        // Colour
+        // Colour (beat-pulse colour wins while flashing)
         var color: UInt8 = LEDColor.rainbow.rawValue
-        if let fc = t.fixedColor {
+        if pulsing, let pc = t.beatPulseColor {
+            color = pc.rawValue
+        } else if let fc = t.fixedColor {
             color = fc.rawValue
         } else if !bands.spectrum.isEmpty {
             // Bass-heavy mix -> red, treble-heavy -> cyan, else rainbow
@@ -629,6 +651,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         tempo.target = self
         tempo.state = t.tempoSync ? .on : .off
         tuneMenu.addItem(tempo)
+        let pulse = NSMenuItem(title: "Beat Pulse (flash on beats)", action: #selector(toggleBeatPulse), keyEquivalent: "p")
+        pulse.target = self
+        pulse.state = t.beatPulse ? .on : .off
+        tuneMenu.addItem(pulse)
+        let pulseColorMenu = NSMenu()
+        let pcAuto = NSMenuItem(title: "Same as Colour setting", action: #selector(setPulseColorAuto), keyEquivalent: "")
+        pcAuto.target = self
+        pcAuto.state = t.beatPulseColor == nil ? .on : .off
+        pulseColorMenu.addItem(pcAuto)
+        pulseColorMenu.addItem(.separator())
+        for color in LEDColor.allCases {
+            let item = NSMenuItem(title: color.label, action: #selector(setPulseColor(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = NSNumber(value: color.rawValue)
+            item.state = (t.beatPulseColor == color) ? .on : .off
+            pulseColorMenu.addItem(item)
+        }
+        let pcItem = NSMenuItem(title: "Flash Colour", action: nil, keyEquivalent: "")
+        pcItem.submenu = pulseColorMenu
+        tuneMenu.addItem(pcItem)
         let reset = NSMenuItem(title: "Reset Defaults", action: #selector(resetTuning), keyEquivalent: "")
         reset.target = self
         tuneMenu.addItem(.separator())
@@ -750,6 +792,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func setBrightnessFloor(_ sender: NSSlider) {
         driver.tuning.brightnessFloor = UInt8(max(1, min(10, Int(sender.doubleValue))))
         if let item = sender.enclosingMenuItem { updateValueLabel(item, tag: 4, value: sender.doubleValue) }
+    }
+
+    @objc func toggleBeatPulse() {
+        driver.tuning.beatPulse.toggle()
+        statusItem.menu = buildMenu()
+    }
+
+    @objc func setPulseColorAuto() {
+        driver.tuning.beatPulseColor = nil
+        statusItem.menu = buildMenu()
+    }
+
+    @objc func setPulseColor(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? UInt8, let color = LEDColor(rawValue: raw) else { return }
+        driver.tuning.beatPulseColor = color
+        statusItem.menu = buildMenu()
     }
 
     @objc func toggleTempoSync() {

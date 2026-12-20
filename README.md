@@ -32,6 +32,9 @@ The menu-bar menu (speaker icon) gives you full control:
   - *Tempo Sync* (⌘T) — detects the track's BPM via spectral-flux onset
     analysis and locks LED speed to the tempo: fast tracks speed the LEDs
     up, slow tracks slow them down. Drum hits also fire an instant kick.
+  - *Beat Pulse* (⌘P) — flashes the whole keyboard to maximum brightness
+    for ~180 ms on every detected beat, with an optional dedicated
+    **Flash Colour** (e.g. white flashes on a red base).
   - *Reset Defaults*
 
 Reactions are immediate: every detected audio onset (attack / drum hit)
