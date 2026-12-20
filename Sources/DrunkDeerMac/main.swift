@@ -41,6 +41,9 @@ final class HIDController {
 
     var connected: Bool { device != nil }
     var connectedProduct: String { productName }
+    fileprivate var lastResponse = Data()
+    fileprivate var responseCount = 0
+    private var inputReportBuf: [UInt8] = []
 
     func scanAndOpen() {
         let mgr = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
@@ -68,6 +71,17 @@ final class HIDController {
         if let size = IOHIDDeviceGetProperty(dev, kIOHIDMaxOutputReportSizeKey as CFString) as? Int, size > 0 {
             reportLength = max(size, 64)
         }
+
+        var reportBuf = [UInt8](repeating: 0, count: 64)
+        reportBuf.withUnsafeMutableBufferPointer { buf in
+            IOHIDDeviceRegisterInputReportCallback(dev, buf.baseAddress!, 64, { ctx, result, sender, type, reportId, data, length in
+                guard let ctx else { return }
+                let me = Unmanaged<HIDController>.fromOpaque(ctx).takeUnretainedValue()
+                me.lastResponse = Data(bytes: data, count: Int(length))
+                me.responseCount += 1
+            }, Unmanaged.passUnretained(self).toOpaque())
+        }
+        inputReportBuf = reportBuf
 
         let r = IOHIDDeviceOpen(dev, IOOptionBits(kIOHIDOptionsTypeNone))
         if r == kIOReturnSuccess {
@@ -710,7 +724,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.menu = buildMenu()
 
         // Auto-start music reactive mode
-        driver.enabled = true    }
+        driver.enabled = true
+
+        // Retry device open every 3s while disconnected (picks up TCC grants
+        // and hot-plug without needing an app relaunch)
+        Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, !self.hid.connected else { return }
+                self.hid.scanAndOpen()
+                self.statusItem.menu = self.buildMenu()
+            }
+        }
+    }
 
     private func buildMenu() -> NSMenu {
         let menu = NSMenu()
