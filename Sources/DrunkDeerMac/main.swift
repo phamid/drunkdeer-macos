@@ -582,9 +582,9 @@ final class MusicReactiveDriver {
         timer?.invalidate()
         timer = nil
         analyser.stop()
-        // Restore a gentle static mode
+        // Park on a bright rainbow marquee rather than a dim static red
         if hid.connected {
-            hid.setLEDMode(mode: LEDMode.alwaysLight.rawValue, speed: 5, brightness: 7, color: LEDColor.rainbow.rawValue)
+            hid.setLEDMode(mode: LEDMode.rainbowMarquee.rawValue, speed: 5, brightness: 10, color: LEDColor.rainbow.rawValue)
         }
     }
 
@@ -624,47 +624,24 @@ final class MusicReactiveDriver {
         }
         let pulsing = now < pulseUntil
 
-        // Column equaliser: the keyboard's built-in directional effects ARE
-        // the equaliser — Wave/Surf/Center/Cross sweep columns across the
-        // board. We pick which one from the dominant frequency band and ride
-        // speed on the energy. One HID packet per update, no flooding.
-        // (Bass left,
-        // treble right). One packet per update using the keyboard's built-in
-        // column/wave effects (modes 2/3/5/14) — no per-key flooding.
+        // Column equaliser: keep it simple and always moving. One mode
+        // (Wave TT Spectrum — a continuous left-to-right sweep), speed
+        // 1..10 straight from the live energy, brightness always max,
+        // colour rainbow. No dedupe tricks: send every interval.
         if t.eqColumns {
             guard now.timeIntervalSince(lastSend) > t.minSendInterval || forceResend else { return }
-
-            // Dominant frequency band drives which column effect + speed
-            let spec = bands.spectrum
-            var maxIdx = 0
-            if !spec.isEmpty {
-                var best: Float = -1
-                for (i, v) in spec.enumerated() where v > best { best = v; maxIdx = i }
-            }
-            // Map the 10 EQ bands onto the keyboard's column effects
-            let columnModes: [UInt8] = [
-                LEDMode.waveTTSpectrum.rawValue,   // deep bass -> wave from left
-                LEDMode.surfRight.rawValue,        // bass
-                LEDMode.centerSurfing.rawValue,    // low-mid -> centre out
-                LEDMode.surfingCross.rawValue,     // mid -> from both ends
-            ]
-            let mode = columnModes[min(maxIdx / 3, columnModes.count - 1)]
-            let speed = UInt8(max(3, min(10, Int(bands.energy * t.sensitivity * 12 + (pulsing ? 4 : 0)))))
-            let brightness: UInt8 = pulsing ? 10 : 10
+            let speed = UInt8(max(2, min(10, Int(bands.energy * t.sensitivity * 14 + (pulsing ? 3 : 0)))))
             let color: UInt8
             if let pc = t.beatPulseColor, pulsing { color = pc.rawValue }
             else if let fc = t.fixedColor { color = fc.rawValue }
             else { color = LEDColor.rainbow.rawValue }
-
-            if forceResend || mode != lastMode || speed != lastSpeed || brightness != lastBrightness || color != lastColor {
-                hid.setLEDMode(mode: mode, speed: speed, brightness: brightness, color: color)
-                lastMode = mode
-                lastSpeed = speed
-                lastBrightness = brightness
-                lastColor = color
-                lastSend = now
-                forceResend = false
-            }
+            hid.setLEDMode(mode: LEDMode.waveTTSpectrum.rawValue, speed: speed, brightness: 10, color: color)
+            lastMode = LEDMode.waveTTSpectrum.rawValue
+            lastSpeed = speed
+            lastBrightness = 10
+            lastColor = color
+            lastSend = now
+            forceResend = false
             return
         }
         guard now.timeIntervalSince(lastSend) > t.minSendInterval || forceResend || onsetFresh || pulsing != wasPulsing else { return }
