@@ -193,7 +193,11 @@ final class AudioAnalyser {
         var mid: Float = 0       // 250-2000 Hz
         var treble: Float = 0    // 2000-16000 Hz
         var energy: Float = 0    // overall RMS
+        var spectrum: [Float] = []  // log-spaced band levels, 0-1 (equaliser bars)
     }
+
+    /// Number of equaliser bands exposed to the driver.
+    static let eqBandCount = 10
 
     private let engine = AVAudioEngine()
     private let fftSize = 1024
@@ -329,11 +333,48 @@ final class AudioAnalyser {
         let rms = sqrtf(sumsq / Float(fftSize))
         let energy = min(1, rms * 4)
 
-        lastBands = Bands(bass: bass, mid: mid, treble: treble, energy: energy)
+        // Log-spaced equaliser bands: 30 Hz .. 16 kHz in eqBandCount steps
+        var spectrum = [Float](repeating: 0, count: Self.eqBandCount)
+        let fLow: Float = log10(30.0), fHigh: Float = log10(16000.0)
+        let n = Float(Self.eqBandCount)
+        for i in 0..<Self.eqBandCount {
+            let f0: Float = powf(10.0, fLow + (fHigh - fLow) * Float(i) / n)
+            let f1: Float = powf(10.0, fLow + (fHigh - fLow) * Float(i + 1) / n)
+            let lo = max(1, Int(f0 / binHz))
+            let hi = min(magnitudes.count - 1, Int(f1 / binHz))
+            guard hi > lo else { continue }
+            var mean: Float = 0
+            magnitudes[lo...hi].withUnsafeBufferPointer { p in
+                vDSP_meanv(p.baseAddress!, 1, &mean, vDSP_Length(p.count))
+            }
+            spectrum[i] = min(1, mean / 30)
+        }
+
+        lastBands = Bands(bass: bass, mid: mid, treble: treble, energy: energy, spectrum: spectrum)
     }
 }
 
 // MARK: - Music-reactive driver
+
+@MainActor
+struct Tuning: Codable {
+    var sensitivity: Float = 1.0      // multiplies energy -> speed
+    var bassDrive: Float = 1.0        // multiplies bass -> brightness
+    var beatThreshold: Float = 0.75   // bass level that counts as a beat
+    var minSendInterval: TimeInterval = 0.4  // HID rate limit
+    var eqMode: Bool = false          // equaliser style: fixed Spectrum mode, speed tracks energy
+    var fixedModeRaw: UInt8? = nil    // nil = cycle reactive modes on beats
+    var fixedMode: LEDMode? {
+        get { fixedModeRaw.flatMap { LEDMode(rawValue: $0) } }
+        set { fixedModeRaw = newValue?.rawValue }
+    }
+    var fixedColorRaw: UInt8? = nil   // nil = auto colour from spectrum
+    var fixedColor: LEDColor? {
+        get { fixedColorRaw.flatMap { LEDColor(rawValue: $0) } }
+        set { fixedColorRaw = newValue?.rawValue }
+    }
+    var brightnessFloor: UInt8 = 1    // never dimmer than this
+}
 
 @MainActor
 final class MusicReactiveDriver {
@@ -345,6 +386,25 @@ final class MusicReactiveDriver {
     private var lastMode: UInt8 = 0xFF
     private var lastSpeed: UInt8 = 0xFF
     private var lastBrightness: UInt8 = 0xFF
+
+    var tuning = Tuning() {
+        didSet { forceResend = true; saveTuning() }
+    }
+    private var forceResend = false
+
+    private static let defaultsKey = "tuning-v1"
+
+    func loadTuning() {
+        guard let data = UserDefaults.standard.data(forKey: Self.defaultsKey),
+              let saved = try? JSONDecoder().decode(Tuning.self, from: data) else { return }
+        tuning = saved
+    }
+
+    private func saveTuning() {
+        if let data = try? JSONEncoder().encode(tuning) {
+            UserDefaults.standard.set(data, forKey: Self.defaultsKey)
+        }
+    }
 
     // Modes that look best reacting to music
     private let reactiveModes: [LEDMode] = [
@@ -369,9 +429,9 @@ final class MusicReactiveDriver {
             NSLog("DrunkDeerMac: could not start audio capture")
             return
         }
-        timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             guard let self else { return }
-            MainActor.assumeIsolated { self.tick() }
+            self.tick()
         }
     }
 
@@ -387,33 +447,52 @@ final class MusicReactiveDriver {
 
     private func tick() {
         let bands = analyser.lastBands
+        let t = tuning
         let now = Date()
-        guard now.timeIntervalSince(lastSend) > 0.4 else { return }
+        guard now.timeIntervalSince(lastSend) > t.minSendInterval || forceResend else { return }
 
-        // Map energy to speed (1-10)
-        let speed = UInt8(max(1, min(10, Int(bands.energy * 10))))
-
-        // Map bass to brightness (1-10)
-        let brightness = UInt8(max(1, min(10, Int(bands.bass * 10))))
-
-        // Cycle mode on strong beats (bass spike)
-        var mode = reactiveModes[modeIndex].rawValue
-        if bands.bass > 0.75 && bands.energy > 0.5 {
-            modeIndex = (modeIndex + 1) % reactiveModes.count
+        // Equaliser style: Spectrum mode whose speed rides the live energy.
+        // Reactive style: cycle modes on beats, speed from energy.
+        var mode: UInt8
+        if t.eqMode {
+            mode = LEDMode.spectrum.rawValue
+        } else if let fixed = t.fixedMode {
+            mode = fixed.rawValue
+        } else {
             mode = reactiveModes[modeIndex].rawValue
+            if bands.bass * t.bassDrive > t.beatThreshold && bands.energy * t.sensitivity > 0.4 {
+                modeIndex = (modeIndex + 1) % reactiveModes.count
+                mode = reactiveModes[modeIndex].rawValue
+            }
         }
 
-        // Color follows treble/mid balance
-        var color: UInt8 = LEDColor.rainbow.rawValue
-        if bands.treble > bands.mid * 1.5 { color = LEDColor.cyan.rawValue }
-        else if bands.bass > bands.mid * 1.5 { color = LEDColor.red.rawValue }
+        // Speed: energy * sensitivity (1-10)
+        let speed = UInt8(max(1, min(10, Int(bands.energy * t.sensitivity * 10))))
 
-        if mode != lastMode || speed != lastSpeed || brightness != lastBrightness {
+        // Brightness: bass * bassDrive, clamped above the floor (1-10)
+        let raw = Int(bands.bass * t.bassDrive * 10)
+        let brightness = UInt8(max(Int(t.brightnessFloor), min(10, max(1, raw))))
+
+        // Colour
+        var color: UInt8 = LEDColor.rainbow.rawValue
+        if let fc = t.fixedColor {
+            color = fc.rawValue
+        } else if !bands.spectrum.isEmpty {
+            // Bass-heavy mix -> red, treble-heavy -> cyan, else rainbow
+            let bassE = bands.spectrum.prefix(3).reduce(0, +)
+            let trebE = bands.spectrum.suffix(3).reduce(0, +)
+            let midE = bands.spectrum[3..<7].reduce(0, +)
+            if trebE > midE * 1.5 { color = LEDColor.cyan.rawValue }
+            else if bassE > midE * 1.5 { color = LEDColor.red.rawValue }
+        }
+
+        if forceResend || mode != lastMode || speed != lastSpeed || brightness != lastBrightness {
             hid.setLEDMode(mode: mode, speed: speed, brightness: brightness, color: color)
             lastMode = mode
             lastSpeed = speed
             lastBrightness = brightness
             lastSend = now
+            forceResend = false
         }
     }
 }
@@ -428,6 +507,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         driver = MusicReactiveDriver(hid: hid)
+        driver.loadTuning()
         hid.scanAndOpen()
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -437,10 +517,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.menu = buildMenu()
 
         // Auto-start music reactive mode
-        driver.enabled = true    }
+        driver.enabled = true
+    }
 
     private func buildMenu() -> NSMenu {
         let menu = NSMenu()
+        let t = driver.tuning
 
         let status = hid.connected ? "Connected: \(hid.connectedProduct)" : "No Drunkdeer keyboard found"
         menu.addItem(withTitle: status, action: nil, keyEquivalent: "")
@@ -451,29 +533,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         reactive.state = driver.enabled ? .on : .off
         menu.addItem(reactive)
 
-        menu.addItem(.separator())
-
-        // Manual modes submenu
-        let modesMenu = NSMenu()
+        // ---- Style submenu ----
+        let styleMenu = NSMenu()
+        let eqItem = NSMenuItem(title: "Equaliser (spectrum bars)", action: #selector(toggleEqStyle), keyEquivalent: "e")
+        eqItem.target = self
+        eqItem.state = t.eqMode ? .on : .off
+        styleMenu.addItem(eqItem)
+        let beatItem = NSMenuItem(title: "Beat Cycling (change effect on beats)", action: #selector(toggleBeatStyle), keyEquivalent: "b")
+        beatItem.target = self
+        beatItem.state = (!t.eqMode && t.fixedMode == nil) ? .on : .off
+        styleMenu.addItem(beatItem)
+        styleMenu.addItem(.separator())
+        let fixedMenu = NSMenu()
         for mode in LEDMode.allCases {
-            let item = NSMenuItem(title: mode.label, action: #selector(setMode(_:)), keyEquivalent: "")
+            let item = NSMenuItem(title: mode.label, action: #selector(setFixedMode(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = NSNumber(value: mode.rawValue)
-            modesMenu.addItem(item)
+            item.state = (t.fixedMode == mode && !t.eqMode) ? .on : .off
+            fixedMenu.addItem(item)
         }
-        let modesItem = NSMenuItem(title: "Set LED Mode", action: nil, keyEquivalent: "")
-        modesItem.submenu = modesMenu
-        menu.addItem(modesItem)
+        let fixedItem = NSMenuItem(title: "Hold One Effect", action: nil, keyEquivalent: "")
+        fixedItem.submenu = fixedMenu
+        styleMenu.addItem(fixedItem)
+        let styleItem = NSMenuItem(title: "Style", action: nil, keyEquivalent: "")
+        styleItem.submenu = styleMenu
+        menu.addItem(styleItem)
 
-        // Color submenu
+        // ---- Tuning submenu (sliders) ----
+        let tuneMenu = NSMenu()
+        tuneMenu.addItem(sliderItem(label: "Sensitivity", value: t.sensitivity, range: 0.2...3.0,
+                                    action: #selector(setSensitivity(_:)), tag: 0))
+        tuneMenu.addItem(sliderItem(label: "Bass Drive", value: t.bassDrive, range: 0.2...3.0,
+                                    action: #selector(setBassDrive(_:)), tag: 1))
+        tuneMenu.addItem(sliderItem(label: "Beat Threshold", value: t.beatThreshold, range: 0.3...1.0,
+                                    action: #selector(setBeatThreshold(_:)), tag: 2))
+        tuneMenu.addItem(sliderItem(label: "Update Rate (s)", value: Float(t.minSendInterval), range: 0.1...2.0,
+                                    action: #selector(setSendInterval(_:)), tag: 3))
+        tuneMenu.addItem(sliderItem(label: "Brightness Floor", value: Float(t.brightnessFloor), range: 1...10,
+                                    action: #selector(setBrightnessFloor(_:)), tag: 4))
+        let reset = NSMenuItem(title: "Reset Defaults", action: #selector(resetTuning), keyEquivalent: "")
+        reset.target = self
+        tuneMenu.addItem(.separator())
+        tuneMenu.addItem(reset)
+        let tuneItem = NSMenuItem(title: "Tuning", action: nil, keyEquivalent: "")
+        tuneItem.submenu = tuneMenu
+        menu.addItem(tuneItem)
+
+        // ---- Colour submenu ----
         let colorMenu = NSMenu()
+        let auto = NSMenuItem(title: "Auto (from music)", action: #selector(setColorAuto), keyEquivalent: "")
+        auto.target = self
+        auto.state = t.fixedColor == nil ? .on : .off
+        colorMenu.addItem(auto)
+        colorMenu.addItem(.separator())
         for color in LEDColor.allCases {
             let item = NSMenuItem(title: color.label, action: #selector(setColor(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = NSNumber(value: color.rawValue)
+            item.state = (t.fixedColor == color) ? .on : .off
             colorMenu.addItem(item)
         }
-        let colorItem = NSMenuItem(title: "Set Color", action: nil, keyEquivalent: "")
+        let colorItem = NSMenuItem(title: "Colour", action: nil, keyEquivalent: "")
         colorItem.submenu = colorMenu
         menu.addItem(colorItem)
 
@@ -486,22 +606,96 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return menu
     }
 
+    private func sliderItem(label: String, value: Float, range: ClosedRange<Float>,
+                            action: Selector, tag: Int) -> NSMenuItem {
+        let item = NSMenuItem(title: label, action: nil, keyEquivalent: "")
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        let slider = NSSlider(value: Double(value), minValue: Double(range.lowerBound),
+                              maxValue: Double(range.upperBound), target: self, action: action)
+        slider.tag = tag
+        slider.frame = NSRect(x: 100, y: 3, width: 150, height: 18)
+        slider.isContinuous = true
+        let text = NSTextField(labelWithString: String(format: "%.2f", value))
+        text.frame = NSRect(x: 252, y: 4, width: 40, height: 16)
+        text.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        text.alignment = .right
+        text.identifier = NSUserInterfaceItemIdentifier("value:\(tag)")
+        container.addSubview(slider)
+        container.addSubview(text)
+        item.view = container
+        return item
+    }
+
+    private func updateValueLabel(_ item: NSMenuItem, tag: Int, value: Double) {
+        for sub in item.view?.subviews ?? [] {
+            if let tf = sub as? NSTextField, tf.identifier?.rawValue == "value:\(tag)" {
+                tf.stringValue = String(format: "%.2f", value)
+            }
+        }
+    }
+
     @objc func toggleReactive() {
         driver.enabled.toggle()
         statusItem.menu = buildMenu()
     }
 
-    @objc func setMode(_ sender: NSMenuItem) {
+    @objc func toggleEqStyle() {
+        driver.tuning.eqMode.toggle()
+        if driver.tuning.eqMode { driver.tuning.fixedMode = nil }
+        statusItem.menu = buildMenu()
+    }
+
+    @objc func toggleBeatStyle() {
+        driver.tuning.eqMode = false
+        driver.tuning.fixedMode = nil
+        statusItem.menu = buildMenu()
+    }
+
+    @objc func setFixedMode(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? UInt8, let mode = LEDMode(rawValue: raw) else { return }
-        driver.enabled = false
-        hid.setLEDMode(mode: mode.rawValue, speed: 5, brightness: 7, color: LEDColor.rainbow.rawValue)
+        driver.tuning.eqMode = false
+        driver.tuning.fixedMode = mode
+        statusItem.menu = buildMenu()
+    }
+
+    @objc func setColorAuto() {
+        driver.tuning.fixedColor = nil
         statusItem.menu = buildMenu()
     }
 
     @objc func setColor(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? UInt8, let color = LEDColor(rawValue: raw) else { return }
-        driver.enabled = false
-        hid.setLEDMode(mode: LEDMode.staticMode.rawValue, speed: 5, brightness: 7, color: color.rawValue)
+        driver.tuning.fixedColor = color
+        statusItem.menu = buildMenu()
+    }
+
+    @objc func setSensitivity(_ sender: NSSlider) {
+        driver.tuning.sensitivity = Float(sender.doubleValue)
+        if let item = sender.enclosingMenuItem { updateValueLabel(item, tag: 0, value: sender.doubleValue) }
+    }
+
+    @objc func setBassDrive(_ sender: NSSlider) {
+        driver.tuning.bassDrive = Float(sender.doubleValue)
+        if let item = sender.enclosingMenuItem { updateValueLabel(item, tag: 1, value: sender.doubleValue) }
+    }
+
+    @objc func setBeatThreshold(_ sender: NSSlider) {
+        driver.tuning.beatThreshold = Float(sender.doubleValue)
+        if let item = sender.enclosingMenuItem { updateValueLabel(item, tag: 2, value: sender.doubleValue) }
+    }
+
+    @objc func setSendInterval(_ sender: NSSlider) {
+        driver.tuning.minSendInterval = sender.doubleValue
+        if let item = sender.enclosingMenuItem { updateValueLabel(item, tag: 3, value: sender.doubleValue) }
+    }
+
+    @objc func setBrightnessFloor(_ sender: NSSlider) {
+        driver.tuning.brightnessFloor = UInt8(max(1, min(10, Int(sender.doubleValue))))
+        if let item = sender.enclosingMenuItem { updateValueLabel(item, tag: 4, value: sender.doubleValue) }
+    }
+
+    @objc func resetTuning() {
+        driver.tuning = Tuning()
         statusItem.menu = buildMenu()
     }
 
