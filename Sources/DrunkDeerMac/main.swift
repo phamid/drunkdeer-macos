@@ -43,7 +43,9 @@ final class HIDController {
     var connectedProduct: String { productName }
     fileprivate var lastResponse = Data()
     fileprivate var responseCount = 0
+    fileprivate var sendFailures = 0
     private var inputReportBuf: [UInt8] = []
+    private var readBuf: [UInt8] = [UInt8](repeating: 0, count: 64)
 
     func scanAndOpen() {
         let mgr = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
@@ -114,9 +116,15 @@ final class HIDController {
                                  CFIndex(reportLength))
         }
         if r != kIOReturnSuccess {
+            sendFailures += 1
             NSLog("DrunkDeerMac: send cmd 0x%x failed 0x%x", command, UInt32(bitPattern: r))
         }
     }
+
+    /// The daemon's protocol expects the keyboard to echo every report back.
+    /// IOHIDDevice delivers those echoes asynchronously to the registered
+    /// input-report callback on the main run loop, so no manual drain is
+    /// needed — but we do count them (responseCount) for diagnostics.
 
     // MARK: Protocol helpers (from drunkdeer-daemon README)
 
@@ -503,6 +511,7 @@ final class MusicReactiveDriver {
     private var lastMode: UInt8 = 0xFF
     private var lastSpeed: UInt8 = 0xFF
     private var lastBrightness: UInt8 = 0xFF
+    private var lastColor: UInt8 = 0xFF
 
     // Beat-pulse state
     private var pulseUntil = Date.distantPast
@@ -569,6 +578,8 @@ final class MusicReactiveDriver {
 
     private var columnLevels: [Float] = Array(repeating: 0, count: KeyMap.columns.count)
     private var lastLitKeys: Set<UInt8> = []
+    private var silentRun = 0
+    private var sendCount = 0
 
     private func tick() {
         let bands = analyser.lastBands
@@ -576,62 +587,20 @@ final class MusicReactiveDriver {
         let now = Date()
         let uptime = ProcessInfo.processInfo.systemUptime
 
-        // Per-key equaliser: columns bounce with the spectrum (bass left,
-        // treble right). Takes priority over built-in effect modes.
-        if t.eqColumns && !bands.spectrum.isEmpty {
-            guard now.timeIntervalSince(lastSend) > 0.08 || forceResend else { return }
-            // Map the 10 EQ bands onto the 15 columns (interpolate)
-            for c in 0..<KeyMap.columns.count {
-                let pos = Float(c) * Float(bands.spectrum.count - 1) / Float(KeyMap.columns.count - 1)
-                let i = Int(pos)
-                let frac = pos - Float(i)
-                let a = bands.spectrum[min(i, bands.spectrum.count - 1)]
-                let b = bands.spectrum[min(i + 1, bands.spectrum.count - 1)]
-                let target = a + (b - a) * frac
-                // Fast attack, slower decay — classic EQ ballistics
-                columnLevels[c] = target > columnLevels[c]
-                    ? target
-                    : columnLevels[c] * 0.72 + target * 0.28
+        // Watchdog: if the analyser reports near-total silence for a while,
+        // the audio feed has likely died (tap lost / permission revoked).
+        // Log it and keep sending a heartbeat so the board never looks dead.
+        if bands.energy < 0.005 && bands.bass < 0.005 {
+            silentRun += 1
+            if silentRun == 50 {
+                NSLog("DrunkDeerMac: WARN audio silent for 5s (tap lost or no playback?) sends=%d fails=%d responses=%d",
+                      sendCount, hid.sendFailures, hid.responseCount)
             }
-            var entries: [(keyID: UInt8, r: UInt8, g: UInt8, b: UInt8, brightness: UInt8)] = []
-            for (c, col) in KeyMap.columns.enumerated() {
-                let level = min(1, columnLevels[c] * t.sensitivity)
-                let litRows = Int((level * Float(col.count)).rounded())
-                for (row, key) in col.enumerated().reversed() {
-                    guard row >= col.count - litRows else { continue }
-                    // Green at the bottom, yellow mid, red at the top
-                    let rgb: (UInt8, UInt8, UInt8)
-                    switch row {
-                    case col.count - 1: rgb = (0, 255, 0)
-                    case col.count - 2: rgb = (128, 255, 0)
-                    default: rgb = (255, 64, 0)
-                    }
-                    entries.append((key, rgb.0, rgb.1, rgb.2, 9))  // 9 = max
-                }
-            }
-            // Paint lit keys, then blank the rest (mode 0x13 is persistent)
-            if entries.isEmpty {
-                hid.setLEDMode(mode: LEDMode.off.rawValue, speed: 5, brightness: 1, color: 0)
-                lastLitKeys = []
-            } else {
-                hid.setLEDMode(mode: 0x13, speed: 5, brightness: 9, color: 0)
-                for start in stride(from: 0, to: entries.count, by: 12) {
-                    let end = min(start + 12, entries.count)
-                    hid.setKeys(Array(entries[start..<end]))
-                }
-                let lit = Set(entries.map { $0.keyID })
-                let allKeys = KeyMap.columns.flatMap { $0 }
-                let toClear = allKeys.filter { !lit.contains($0) && lastLitKeys.contains($0) }
-                for start in stride(from: 0, to: toClear.count, by: 12) {
-                    let end = min(start + 12, toClear.count)
-                    hid.setKeys(toClear[start..<end].map { ($0, 0, 0, 0, 9) })
-                }
-                lastLitKeys = lit
-            }
-            lastSend = now
-            forceResend = false
-            return
+        } else {
+            silentRun = 0
         }
+
+
 
         // Instant reaction: an audio onset (drum hit / attack) sends NOW,
         // bypassing the rate limit.
@@ -642,6 +611,50 @@ final class MusicReactiveDriver {
             pulseUntil = now.addingTimeInterval(0.18)   // flash duration
         }
         let pulsing = now < pulseUntil
+
+        // Column equaliser: the keyboard's built-in directional effects ARE
+        // the equaliser — Wave/Surf/Center/Cross sweep columns across the
+        // board. We pick which one from the dominant frequency band and ride
+        // speed on the energy. One HID packet per update, no flooding.
+        // (Bass left,
+        // treble right). One packet per update using the keyboard's built-in
+        // column/wave effects (modes 2/3/5/14) — no per-key flooding.
+        if t.eqColumns {
+            guard now.timeIntervalSince(lastSend) > t.minSendInterval || forceResend else { return }
+
+            // Dominant frequency band drives which column effect + speed
+            let spec = bands.spectrum
+            var maxIdx = 0
+            if !spec.isEmpty {
+                var best: Float = -1
+                for (i, v) in spec.enumerated() where v > best { best = v; maxIdx = i }
+            }
+            // Map the 10 EQ bands onto the keyboard's column effects
+            let columnModes: [UInt8] = [
+                LEDMode.waveTTSpectrum.rawValue,   // deep bass -> wave from left
+                LEDMode.surfRight.rawValue,        // bass
+                LEDMode.centerSurfing.rawValue,    // low-mid -> centre out
+                LEDMode.surfingCross.rawValue,     // mid -> from both ends
+            ]
+            let mode = columnModes[min(maxIdx / 3, columnModes.count - 1)]
+            let speed = UInt8(max(1, min(10, Int(bands.energy * t.sensitivity * 12 + (pulsing ? 4 : 0)))))
+            let brightness: UInt8 = pulsing ? 10 : 10
+            let color: UInt8
+            if let pc = t.beatPulseColor, pulsing { color = pc.rawValue }
+            else if let fc = t.fixedColor { color = fc.rawValue }
+            else { color = LEDColor.rainbow.rawValue }
+
+            if forceResend || mode != lastMode || speed != lastSpeed || brightness != lastBrightness || color != lastColor {
+                hid.setLEDMode(mode: mode, speed: speed, brightness: brightness, color: color)
+                lastMode = mode
+                lastSpeed = speed
+                lastBrightness = brightness
+                lastColor = color
+                lastSend = now
+                forceResend = false
+            }
+            return
+        }
         guard now.timeIntervalSince(lastSend) > t.minSendInterval || forceResend || onsetFresh || pulsing != wasPulsing else { return }
         wasPulsing = pulsing
 
