@@ -13,6 +13,28 @@ over HID in real time:
 - **Effects cycle** on strong beats
 - **Colour** shifts with the treble/bass balance
 
+### Styles & tuning
+
+The menu-bar menu (speaker icon) gives you full control:
+
+- **Style**
+  - *Equaliser* — locks the keyboard to the Spectrum effect and rides its
+    speed on the live audio energy, like a real EQ
+  - *Beat Cycling* — switches effects on bass beats (default)
+  - *Hold One Effect* — pick any of the 20 built-in modes and let it pulse
+    to the music
+- **Tuning** — live sliders, applied instantly:
+  - *Sensitivity* (0.2–3.0) — how hard the music drives LED speed
+  - *Bass Drive* (0.2–3.0) — how much bass pumps the brightness
+  - *Beat Threshold* — how punchy a beat must be to switch effects
+  - *Update Rate* — how often LEDs receive new commands (0.1–2 s)
+  - *Brightness Floor* — minimum brightness when the music is quiet
+  - *Reset Defaults*
+- **Colour** — Auto (red when bass-heavy, cyan when treble-heavy, rainbow
+  otherwise) or lock any of the 8 fixed colours
+
+All settings persist between launches (UserDefaults).
+
 ## How it works
 
 The keyboard speaks a 64-byte HID protocol (report ID `0x04`, command byte,
@@ -55,16 +77,25 @@ permission the app still runs but the LEDs won't react.
 
 ```bash
 swift build -c release
-.build/release/DrunkDeerMac
+codesign -s - $(swift build -c release --show-bin-path)/DrunkDeerMac
 ```
 
-The app lives in the menu bar (speaker icon). Click it to:
+Or package it as a proper .app bundle (recommended — gives it its own TCC
+permission identity instead of inheriting the launcher's):
 
-- toggle **Music Reactive Mode**
-- pick a fixed **LED Mode** (Wave, Spectrum, Ripple, Serpent, …)
-- pick a fixed **Colour**
-- **Rescan** the keyboard
-- **Quit**
+```bash
+BIN=$(swift build -c release --show-bin-path)/DrunkDeerMac
+mkdir -p DrunkDeerMac.app/Contents/MacOS
+printf 'APPL????' > DrunkDeerMac.app/Contents/PkgInfo
+cp "$BIN" DrunkDeerMac.app/Contents/MacOS/DrunkDeerMac
+# add an Info.plist with CFBundleIdentifier + LSUIElement, then:
+codesign --force --deep -s - DrunkDeerMac.app
+open DrunkDeerMac.app
+```
+
+The app lives in the menu bar (speaker icon). Click it to toggle **Music
+Reactive Mode**, choose a **Style**, adjust **Tuning** sliders, pick a
+**Colour**, **Rescan** the keyboard, or **Quit**.
 
 ## Architecture
 
@@ -72,8 +103,9 @@ Single-file Swift executable (`Sources/DrunkDeerMac/main.swift`):
 
 - `HIDController` — IOHIDManager device discovery + 64-byte report sender
 - `AudioAnalyser` — AVAudioEngine + CoreAudio process tap, vDSP FFT, band extraction
-- `MusicReactiveDriver` — maps bands → LED mode/speed/brightness/colour
-- `AppDelegate` — NSStatusItem menu
+- `MusicReactiveDriver` — maps bands → LED mode/speed/brightness/colour,
+  with a `Codable` `Tuning` struct persisted to UserDefaults
+- `AppDelegate` — NSStatusItem menu with style, tuning sliders and colour
 
 ## Credits
 
