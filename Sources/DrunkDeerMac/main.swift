@@ -138,7 +138,7 @@ final class HIDController {
         var packet = [UInt8](repeating: 0, count: reportLength)
         packet[0] = 0x04; packet[1] = 0xAE; packet[2] = 0x01
         packet[3] = 0x00; packet[4] = 0x00; packet[5] = 0x13
-        packet[6] = 0x06; packet[7] = 0x09; packet[8] = 0xFF
+        packet[6] = 0x06; packet[7] = 0x09; packet[8] = 0xFF  // brightness 9 = max (daemon: >9 keyboard stops responding)
         var off = 9
         for e in entries.prefix(12) {
             guard off + 4 <= reportLength else { break }
@@ -482,7 +482,7 @@ struct Tuning: Codable {
         get { fixedColorRaw.flatMap { LEDColor(rawValue: $0) } }
         set { fixedColorRaw = newValue?.rawValue }
     }
-    var brightnessFloor: UInt8 = 1    // never dimmer than this
+    var brightnessFloor: UInt8 = 9    // never dimmer than this (9 = max)
     var tempoSync: Bool = true        // drive speed from detected BPM + instant onsets
     var eqColumns: Bool = true        // per-key RGB columns bouncing like an equaliser
     var beatPulse: Bool = true        // flash brightness to max on every beat
@@ -606,7 +606,7 @@ final class MusicReactiveDriver {
                     case col.count - 2: rgb = (128, 255, 0)
                     default: rgb = (255, 64, 0)
                     }
-                    entries.append((key, rgb.0, rgb.1, rgb.2, 9))
+                    entries.append((key, rgb.0, rgb.1, rgb.2, 9))  // 9 = max
                 }
             }
             // Paint lit keys, then blank the rest (mode 0x13 is persistent)
@@ -677,6 +677,7 @@ final class MusicReactiveDriver {
         let raw = Int(bands.bass * t.bassDrive * 10)
         var brightness = UInt8(max(Int(t.brightnessFloor), min(10, max(1, raw))))
         if pulsing { brightness = 10 }
+        brightness = 10   // owner request: keep the board at full brightness
 
         // Colour (beat-pulse colour wins while flashing)
         var color: UInt8 = LEDColor.rainbow.rawValue
