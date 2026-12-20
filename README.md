@@ -29,7 +29,13 @@ The menu-bar menu (speaker icon) gives you full control:
   - *Beat Threshold* — how punchy a beat must be to switch effects
   - *Update Rate* — how often LEDs receive new commands (0.1–2 s)
   - *Brightness Floor* — minimum brightness when the music is quiet
+  - *Tempo Sync* (⌘T) — detects the track's BPM via spectral-flux onset
+    analysis and locks LED speed to the tempo: fast tracks speed the LEDs
+    up, slow tracks slow them down. Drum hits also fire an instant kick.
   - *Reset Defaults*
+
+Reactions are immediate: every detected audio onset (attack / drum hit)
+bypasses the update-rate limiter and sends a new LED command on the spot.
 - **Colour** — Auto (red when bass-heavy, cyan when treble-heavy, rainbow
   otherwise) or lock any of the 8 fixed colours
 

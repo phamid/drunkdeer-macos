@@ -207,7 +207,13 @@ final class AudioAnalyser {
 
     private(set) var lastBands = Bands()
     private(set) var isActive = false
+    private(set) var lastOnsetTime: TimeInterval = 0   // mach time of most recent onset
+    private(set) var estimatedBPM: Double = 0          // rolling tempo estimate (0 = unknown)
     private var activeTapID: AudioObjectID = kAudioObjectUnknown
+
+    // Onset / tempo state
+    private var fluxHistory: [Float] = []
+    private var onsetIntervals: [Double] = []
 
     init() {
         // Pre-compute Hann window (full, normalized)
@@ -351,6 +357,39 @@ final class AudioAnalyser {
         }
 
         lastBands = Bands(bass: bass, mid: mid, treble: treble, energy: energy, spectrum: spectrum)
+
+        detectOnset(bass: bass, mid: mid, treble: treble)
+    }
+
+    /// Spectral-flux onset detector: fires when the summed high-frequency
+    /// flux exceeds its running mean by a margin. Feeds beat-synced speed.
+    private func detectOnset(bass: Float, mid: Float, treble: Float) {
+        let now = ProcessInfo.processInfo.systemUptime
+
+        // Onset = sudden jump in broadband content (attack transient)
+        let flux = mid * 0.6 + treble * 1.0 + bass * 0.4
+        fluxHistory.append(flux)
+        if fluxHistory.count > 43 { fluxHistory.removeFirst() }
+        let mean = fluxHistory.reduce(0, +) / Float(fluxHistory.count)
+        let isOnset = flux > mean * 1.6 + 0.08 && (now - lastOnsetTime) > 0.12
+
+        guard isOnset else { return }
+        let gap = now - lastOnsetTime
+        lastOnsetTime = now
+
+        // Accumulate inter-onset intervals for tempo estimation
+        if gap > 0.2 && gap < 2.0 {
+            onsetIntervals.append(gap)
+            if onsetIntervals.count > 24 { onsetIntervals.removeFirst() }
+            if onsetIntervals.count >= 6 {
+                let sorted = onsetIntervals.sorted()
+                let median = sorted[sorted.count / 2]
+                var bpm = 60.0 / median
+                while bpm < 70 { bpm *= 2 }
+                while bpm > 180 { bpm /= 2 }
+                estimatedBPM = bpm
+            }
+        }
     }
 }
 
@@ -374,6 +413,7 @@ struct Tuning: Codable {
         set { fixedColorRaw = newValue?.rawValue }
     }
     var brightnessFloor: UInt8 = 1    // never dimmer than this
+    var tempoSync: Bool = true        // drive speed from detected BPM + instant onsets
 }
 
 @MainActor
@@ -449,7 +489,12 @@ final class MusicReactiveDriver {
         let bands = analyser.lastBands
         let t = tuning
         let now = Date()
-        guard now.timeIntervalSince(lastSend) > t.minSendInterval || forceResend else { return }
+        let uptime = ProcessInfo.processInfo.systemUptime
+
+        // Instant reaction: an audio onset (drum hit / attack) sends NOW,
+        // bypassing the rate limit.
+        let onsetFresh = uptime - analyser.lastOnsetTime < 0.06
+        guard now.timeIntervalSince(lastSend) > t.minSendInterval || forceResend || onsetFresh else { return }
 
         // Equaliser style: Spectrum mode whose speed rides the live energy.
         // Reactive style: cycle modes on beats, speed from energy.
@@ -466,8 +511,17 @@ final class MusicReactiveDriver {
             }
         }
 
-        // Speed: energy * sensitivity (1-10)
-        let speed = UInt8(max(1, min(10, Int(bands.energy * t.sensitivity * 10))))
+        // Speed: tempo-synced when available, else energy * sensitivity (1-10)
+        var speedVal: Float
+        if t.tempoSync, analyser.estimatedBPM > 0 {
+            // 60 BPM -> 1, 180 BPM -> 10; onsets add an instant kick
+            speedVal = Float((analyser.estimatedBPM - 50.0) / 14.0) + bands.energy * t.sensitivity * 3.0
+            if onsetFresh { speedVal += 2.5 }
+        } else {
+            speedVal = bands.energy * t.sensitivity * 10.0
+            if onsetFresh { speedVal += 2.0 }
+        }
+        let speed = UInt8(max(1, min(10, Int(speedVal))))
 
         // Brightness: bass * bassDrive, clamped above the floor (1-10)
         let raw = Int(bands.bass * t.bassDrive * 10)
@@ -571,6 +625,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                     action: #selector(setSendInterval(_:)), tag: 3))
         tuneMenu.addItem(sliderItem(label: "Brightness Floor", value: Float(t.brightnessFloor), range: 1...10,
                                     action: #selector(setBrightnessFloor(_:)), tag: 4))
+        let tempo = NSMenuItem(title: "Tempo Sync (BPM speed)", action: #selector(toggleTempoSync), keyEquivalent: "t")
+        tempo.target = self
+        tempo.state = t.tempoSync ? .on : .off
+        tuneMenu.addItem(tempo)
         let reset = NSMenuItem(title: "Reset Defaults", action: #selector(resetTuning), keyEquivalent: "")
         reset.target = self
         tuneMenu.addItem(.separator())
@@ -692,6 +750,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func setBrightnessFloor(_ sender: NSSlider) {
         driver.tuning.brightnessFloor = UInt8(max(1, min(10, Int(sender.doubleValue))))
         if let item = sender.enclosingMenuItem { updateValueLabel(item, tag: 4, value: sender.doubleValue) }
+    }
+
+    @objc func toggleTempoSync() {
+        driver.tuning.tempoSync.toggle()
+        statusItem.menu = buildMenu()
     }
 
     @objc func resetTuning() {
