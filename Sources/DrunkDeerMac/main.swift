@@ -526,7 +526,11 @@ final class MusicReactiveDriver {
     private var lastOnsetSeen: TimeInterval = 0
 
     var tuning = Tuning() {
-        didSet { forceResend = true; saveTuning() }
+        didSet {
+            forceResend = true
+            lastMode = 0xFF; lastSpeed = 0xFF; lastBrightness = 0xFF; lastColor = 0xFF
+            saveTuning()
+        }
     }
     private var forceResend = false
     private var wasPulsing = false
@@ -645,7 +649,7 @@ final class MusicReactiveDriver {
                 LEDMode.surfingCross.rawValue,     // mid -> from both ends
             ]
             let mode = columnModes[min(maxIdx / 3, columnModes.count - 1)]
-            let speed = UInt8(max(1, min(10, Int(bands.energy * t.sensitivity * 12 + (pulsing ? 4 : 0)))))
+            let speed = UInt8(max(3, min(10, Int(bands.energy * t.sensitivity * 12 + (pulsing ? 4 : 0)))))
             let brightness: UInt8 = pulsing ? 10 : 10
             let color: UInt8
             if let pc = t.beatPulseColor, pulsing { color = pc.rawValue }
