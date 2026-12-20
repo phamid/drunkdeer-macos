@@ -114,6 +114,62 @@ final class HIDController {
     func queryIdentity() {
         send(command: 0xA0, payload: [])
     }
+
+    /// Per-key RGB: mode 0x13 (static), one key per 64-byte packet.
+    /// Layout (from drunkdeer-daemon device.rs):
+    ///   [0x04, 0xAE, 0x01, 0x00, 0x00, 0x13, 0x06, brightness, 0xFF, keyID, R, G, B, ...]
+    /// Up to 12 keys fit per packet (keyID + RGB triplets from offset 9).
+    func setKeys(_ entries: [(keyID: UInt8, r: UInt8, g: UInt8, b: UInt8, brightness: UInt8)]) {
+        guard let dev = device else { return }
+        var packet = [UInt8](repeating: 0, count: reportLength)
+        packet[0] = 0x04; packet[1] = 0xAE; packet[2] = 0x01
+        packet[3] = 0x00; packet[4] = 0x00; packet[5] = 0x13
+        packet[6] = 0x06; packet[7] = 0x09; packet[8] = 0xFF
+        var off = 9
+        for e in entries.prefix(12) {
+            guard off + 4 <= reportLength else { break }
+            packet[off] = e.keyID
+            packet[off + 1] = e.r
+            packet[off + 2] = e.g
+            packet[off + 3] = e.b
+            off += 4
+        }
+        let r = packet.withUnsafeBytes { buf in
+            IOHIDDeviceSetReport(dev, kIOHIDReportTypeOutput, 0x04,
+                                 buf.bindMemory(to: UInt8.self).baseAddress!,
+                                 CFIndex(reportLength))
+        }
+        if r != kIOReturnSuccess {
+            NSLog("DrunkDeerMac: per-key send failed 0x%x", UInt32(bitPattern: r))
+        }
+    }
+}
+
+// MARK: - Key matrix (G60/G65 65% layout, IDs from drunkdeer-daemon key_id.rs)
+
+enum KeyMap {
+    /// Columns left->right; each column lists its keys top->bottom.
+    /// Bass on the left, treble on the right — like a real equaliser.
+    static let columns: [[UInt8]] = [
+        [0x95, 0xAA, 0xBF, 0xD4, 0xE9],             // Esc, Tab, Caps, LShift, LCtrl
+        [0x96, 0xAB, 0xC0, 0xD6, 0xEA],             // 1, Q, A, Z, LWin
+        [0x97, 0xAC, 0xC1, 0xD7, 0xEB],             // 2, W, S, X, LAlt
+        [0x98, 0xAD, 0xC2, 0xD8],                   // 3, E, D, C
+        [0x99, 0xAE, 0xC3, 0xD9],                   // 4, R, F, V
+        [0x9A, 0xAF, 0xC4, 0xDA],                   // 5, T, G, B
+        [0x9B, 0xB0, 0xC5, 0xDB],                   // 6, Y, H, N
+        [0x9C, 0xB1, 0xC6, 0xDC],                   // 7, U, J, M
+        [0x9D, 0xB2, 0xC7, 0xDD],                   // 8, I, K, comma
+        [0x9E, 0xB3, 0xC8, 0xDE],                   // 9, L, period
+        [0x9F, 0xB4, 0xC9, 0xDF],                   // 0, P, semicolon, slash
+        [0xA0, 0xB5, 0xCA, 0xEF],                   // minus, bracket, quote, space
+        [0xA1, 0xB6, 0xCC],                         // equals, rbracket, enter
+        [0xA2, 0xB7, 0xE1, 0xF3],                   // bspace, backslash, rshift, ralt
+        [0xF4, 0xF5, 0xF6],                         // fn, menu, rctrl
+    ]
+
+    /// Column index for each of the 10 EQ bands (bands map onto 10 spread columns).
+    static let bandToColumn: [Int] = [0, 1, 3, 4, 5, 7, 8, 10, 12, 13]
 }
 
 // MARK: - Lighting modes (README table)
@@ -414,6 +470,7 @@ struct Tuning: Codable {
     }
     var brightnessFloor: UInt8 = 1    // never dimmer than this
     var tempoSync: Bool = true        // drive speed from detected BPM + instant onsets
+    var eqColumns: Bool = true        // per-key RGB columns bouncing like an equaliser
     var beatPulse: Bool = true        // flash brightness to max on every beat
     var beatPulseColorRaw: UInt8? = nil  // colour used for the flash (nil = current)
     var beatPulseColor: LEDColor? {
@@ -496,11 +553,71 @@ final class MusicReactiveDriver {
         }
     }
 
+    private var columnLevels: [Float] = Array(repeating: 0, count: KeyMap.columns.count)
+    private var lastLitKeys: Set<UInt8> = []
+
     private func tick() {
         let bands = analyser.lastBands
         let t = tuning
         let now = Date()
         let uptime = ProcessInfo.processInfo.systemUptime
+
+        // Per-key equaliser: columns bounce with the spectrum (bass left,
+        // treble right). Takes priority over built-in effect modes.
+        if t.eqColumns && !bands.spectrum.isEmpty {
+            guard now.timeIntervalSince(lastSend) > 0.08 || forceResend else { return }
+            // Map the 10 EQ bands onto the 15 columns (interpolate)
+            for c in 0..<KeyMap.columns.count {
+                let pos = Float(c) * Float(bands.spectrum.count - 1) / Float(KeyMap.columns.count - 1)
+                let i = Int(pos)
+                let frac = pos - Float(i)
+                let a = bands.spectrum[min(i, bands.spectrum.count - 1)]
+                let b = bands.spectrum[min(i + 1, bands.spectrum.count - 1)]
+                let target = a + (b - a) * frac
+                // Fast attack, slower decay — classic EQ ballistics
+                columnLevels[c] = target > columnLevels[c]
+                    ? target
+                    : columnLevels[c] * 0.72 + target * 0.28
+            }
+            var entries: [(keyID: UInt8, r: UInt8, g: UInt8, b: UInt8, brightness: UInt8)] = []
+            for (c, col) in KeyMap.columns.enumerated() {
+                let level = min(1, columnLevels[c] * t.sensitivity)
+                let litRows = Int((level * Float(col.count)).rounded())
+                for (row, key) in col.enumerated().reversed() {
+                    guard row >= col.count - litRows else { continue }
+                    // Green at the bottom, yellow mid, red at the top
+                    let rgb: (UInt8, UInt8, UInt8)
+                    switch row {
+                    case col.count - 1: rgb = (0, 255, 0)
+                    case col.count - 2: rgb = (128, 255, 0)
+                    default: rgb = (255, 64, 0)
+                    }
+                    entries.append((key, rgb.0, rgb.1, rgb.2, 9))
+                }
+            }
+            // Paint lit keys, then blank the rest (mode 0x13 is persistent)
+            if entries.isEmpty {
+                hid.setLEDMode(mode: LEDMode.off.rawValue, speed: 5, brightness: 1, color: 0)
+                lastLitKeys = []
+            } else {
+                hid.setLEDMode(mode: 0x13, speed: 5, brightness: 9, color: 0)
+                for start in stride(from: 0, to: entries.count, by: 12) {
+                    let end = min(start + 12, entries.count)
+                    hid.setKeys(Array(entries[start..<end]))
+                }
+                let lit = Set(entries.map { $0.keyID })
+                let allKeys = KeyMap.columns.flatMap { $0 }
+                let toClear = allKeys.filter { !lit.contains($0) && lastLitKeys.contains($0) }
+                for start in stride(from: 0, to: toClear.count, by: 12) {
+                    let end = min(start + 12, toClear.count)
+                    hid.setKeys(toClear[start..<end].map { ($0, 0, 0, 0, 9) })
+                }
+                lastLitKeys = lit
+            }
+            lastSend = now
+            forceResend = false
+            return
+        }
 
         // Instant reaction: an audio onset (drum hit / attack) sends NOW,
         // bypassing the rate limit.
@@ -610,7 +727,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // ---- Style submenu ----
         let styleMenu = NSMenu()
-        let eqItem = NSMenuItem(title: "Equaliser (spectrum bars)", action: #selector(toggleEqStyle), keyEquivalent: "e")
+        let colsItem = NSMenuItem(title: "Equaliser Columns (per-key RGB)", action: #selector(toggleEqColumns), keyEquivalent: "k")
+        colsItem.target = self
+        colsItem.state = t.eqColumns ? .on : .off
+        styleMenu.addItem(colsItem)
+        let eqItem = NSMenuItem(title: "Equaliser (built-in spectrum)", action: #selector(toggleEqStyle), keyEquivalent: "e")
         eqItem.target = self
         eqItem.state = t.eqMode ? .on : .off
         styleMenu.addItem(eqItem)
@@ -735,6 +856,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func toggleReactive() {
         driver.enabled.toggle()
+        statusItem.menu = buildMenu()
+    }
+
+    @objc func toggleEqColumns() {
+        driver.tuning.eqColumns.toggle()
         statusItem.menu = buildMenu()
     }
 
