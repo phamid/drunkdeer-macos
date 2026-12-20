@@ -55,7 +55,6 @@ final class HIDController {
         // ignores LED commands — the 0xFF00 one is the control interface.
         let match: CFDictionary = [
             kIOHIDVendorIDKey: DrunkDeer.vendorID,
-            "PrimaryUsagePage": 0xFF00,
         ] as CFDictionary
         IOHIDManagerSetDeviceMatching(mgr, match)
         IOHIDManagerScheduleWithRunLoop(mgr, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
@@ -66,11 +65,15 @@ final class HIDController {
         }
         manager = mgr
 
-        guard let devices = IOHIDManagerCopyDevices(mgr) as? Set<IOHIDDevice>,
-              let dev = devices.first else {
+        guard let devices = IOHIDManagerCopyDevices(mgr) as? Set<IOHIDDevice>, !devices.isEmpty else {
             NSLog("DrunkDeerMac: no Drunkdeer device found")
             return
         }
+        // Prefer the vendor-defined control interface (usage page 0xFF00) —
+        // the standard keyboard interface ACKs but ignores LED commands.
+        let dev = devices.first(where: {
+            IOHIDDeviceGetProperty($0, kIOHIDPrimaryUsagePageKey as CFString) as? Int == 0xFF00
+        }) ?? devices.first!
 
         let pid = (IOHIDDeviceGetProperty(dev, kIOHIDProductIDKey as CFString) as? UInt64) ?? 0
         productName = DrunkDeer.products[pid] ?? String(format: "Drunkdeer (pid 0x%04x)", pid)
@@ -742,8 +745,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         statusItem.menu = buildMenu()
 
-        // Auto-start music reactive mode
-        driver.enabled = true
+        // Auto-start music reactive mode (skip when launched with --test-cycle,
+        // which runs the all-modes hardware test instead)
+        if CommandLine.arguments.contains("--test-cycle") {
+            cycleAllModes()
+        } else {
+            driver.enabled = true
+        }
 
         // Retry device open every 3s while disconnected (picks up TCC grants
         // and hot-plug without needing an app relaunch)
@@ -862,6 +870,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(colorItem)
 
         menu.addItem(.separator())
+        let test = NSMenuItem(title: "Test: Cycle All Modes", action: #selector(cycleAllModes), keyEquivalent: "x")
+        test.target = self
+        menu.addItem(test)
         let rescan = NSMenuItem(title: "Rescan Device", action: #selector(rescan), keyEquivalent: "r")
         rescan.target = self
         menu.addItem(rescan)
@@ -987,6 +998,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func resetTuning() {
         driver.tuning = Tuning()
         statusItem.menu = buildMenu()
+    }
+
+    private var cycleTimer: Timer?
+
+    @objc func cycleAllModes() {
+        guard hid.connected else { return }
+        driver.enabled = false          // pause reactivity so it doesn't fight the test
+        cycleTimer?.invalidate()
+        var mode: UInt8 = 0
+        NSLog("DrunkDeerMac: TEST cycling modes 0..19")
+        cycleTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] t in
+            guard let self else { t.invalidate(); return }
+            self.hid.setLEDMode(mode: mode, speed: 7, brightness: 10, color: 0)
+            NSLog("DrunkDeerMac: TEST mode=%d", mode)
+            mode += 1
+            if mode > 19 {
+                t.invalidate()
+                self.cycleTimer = nil
+                self.driver.enabled = true   // resume music reactive
+            }
+        }
     }
 
     @objc func rescan() {
