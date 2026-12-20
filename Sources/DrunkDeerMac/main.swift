@@ -49,8 +49,13 @@ final class HIDController {
 
     func scanAndOpen() {
         let mgr = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
+        // Match vendor AND usage page 0xFF00 (vendor-defined), exactly like
+        // the daemon's find_and_open_device. The keyboard exposes several HID
+        // interfaces; the standard keyboard one (usage page 1) ACKs reports but
+        // ignores LED commands — the 0xFF00 one is the control interface.
         let match: CFDictionary = [
             kIOHIDVendorIDKey: DrunkDeer.vendorID,
+            "PrimaryUsagePage": 0xFF00,
         ] as CFDictionary
         IOHIDManagerSetDeviceMatching(mgr, match)
         IOHIDManagerScheduleWithRunLoop(mgr, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
